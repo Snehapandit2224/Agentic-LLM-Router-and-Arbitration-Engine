@@ -1,329 +1,229 @@
-# Multi-LLM Arbitration Engine
+# Agentic LLM Router and Arbitration Engine
 
-A production-grade research prototype that orchestrates multiple Large Language Models (LLMs) to provide consensus-driven answers with explicit confidence scoring.
+Ask several large language models the same question, break their answers into individual claims, and keep only the claims they agree on.
 
-## Overview
+The engine sends one prompt to multiple LLM providers, splits each response into claims, groups claims that mean the same thing using sentence embeddings, and returns a merged answer with a confidence score. It is a research prototype, not a production service.
 
-This system implements a 3-LLM arbitration pipeline that:
+## How it works
 
-1. **Analyzes** user questions to extract metadata (concept, intent, difficulty)
-2. **Queries** three independent LLM providers with identical prompts
-3. **Extracts** atomic factual claims from each response
-4. **Detects** agreement and disagreement at the claim level
-5. **Produces** a merged consensus answer with confidence metrics
+```mermaid
+flowchart TD
+    Q[Question] --> I[Interpreter agent<br/>concept, intent, difficulty, keywords]
+    Q --> P[Canonical prompt]
+    P --> B[Cohere]
+    P --> C[Groq]
+    B --> E[Claim extraction]
+    C --> E
+    E --> S[Semantic clustering<br/>all-MiniLM-L6-v2]
+    S --> A[Agreement table<br/>which models support each claim]
+    A --> F[Confidence score]
+    A --> M[Merged answer]
+```
 
-### Key Features
+1. **Interpret**: rules and regular expressions tag the question with a concept, intent, difficulty and keywords. The tags are returned in the result; they do not yet change the prompt or choose a model.
+2. **Query**: each model receives the same prompt from `prompts/canonical_prompt.txt`, one after the other.
+3. **Extract**: each response is split into sentences. Sentences that are too short, open with an opinion or connecting phrase, or lack a common verb are dropped.
+4. **Cluster**: claims are embedded and grouped by cosine similarity, so differently worded versions of a claim can count as one.
+5. **Arbitrate**: each group is labelled supported, disputed or unanimous.
+6. **Answer**: supported claims are joined into the final answer.
 
-- **Multi-Provider Support**: OpenAI (GPT), Cohere, and Ollama (local LLaMA 3)
-- **Claim-Level Analysis**: Extracts and compares atomic factual statements
-- **Confidence Scoring**: Multiple scoring algorithms (basic, weighted, entropy-based)
-- **Production-Ready**: Comprehensive error handling, logging, and type hints
-- **Extensible Architecture**: Modular design for easy enhancement
+If one provider fails, the pipeline continues with the others. It raises an error only when all of them fail.
 
-## Architecture
+## Models
+
+| Function | Provider | Default model | API key | Used in the pipeline |
+|---|---|---|---|---|
+| `call_llm_a` | OpenAI | `gpt-3.5-turbo` | `OPENAI_API_KEY` | No, only by the optional HyDE agent |
+| `call_llm_b` | Cohere | `command-a-03-2025` | `COHERE_API_KEY` | Yes |
+| `call_llm_c` | Groq | `llama-3.1-8b-instant` (retired, see [step 3](#3-update-the-groq-model)) | `GROQ_API_KEY` | Yes |
+
+## Getting started
+
+You need Python 3.10 or newer, a [Cohere API key](https://dashboard.cohere.com/api-keys) and a [Groq API key](https://console.groq.com/keys).
+
+### 1. Clone and install
+
+```bash
+git clone https://github.com/Snehapandit2224/Agentic-LLM-Router-and-Arbitration-Engine.git arbitration_engine
+cd arbitration_engine
+
+python -m venv venv
+source venv/bin/activate      # Windows: venv\Scripts\activate
+
+pip install -r requirements.txt sentence-transformers scikit-learn
+```
+
+Keep the folder name `arbitration_engine`: the tests and examples import the project by that name. `sentence-transformers` and `scikit-learn` are required but not yet listed in `requirements.txt`.
+
+The embedding model is downloaded from Hugging Face the first time you run the project, so that run needs internet access and takes longer.
+
+### 2. Add your API keys
+
+Create a file named `.env` in the project root:
+
+```env
+COHERE_API_KEY=your-cohere-key
+GROQ_API_KEY=your-groq-key
+OPENAI_API_KEY=unused
+```
+
+The command-line demo refuses to start unless all three are set, but the pipeline never calls OpenAI, so a placeholder is enough. Use a real OpenAI key only if you call the HyDE agent. `.env` is already in `.gitignore`.
+
+### 3. Update the Groq model
+
+Groq shut down `llama-3.1-8b-instant` for free and developer accounts on August 16, 2026 and recommends `openai/gpt-oss-20b` instead ([Groq deprecations](https://console.groq.com/docs/deprecations)). In `agents/llm_clients.py`, change the default in `call_llm_c`:
+
+```python
+def call_llm_c(prompt: str, model: str = "openai/gpt-oss-20b", max_tokens: int = 1000) -> str:
+```
+
+Without this change the Groq call fails on those accounts and you get an answer from Cohere alone, with nothing to arbitrate.
+
+### 4. Run the demo
+
+```bash
+python pipeline/run_pipeline.py
+```
+
+Type a question at the prompt, or `exit` to quit. After each answer you can save the full result as JSON.
+
+## Use it from Python
+
+Run this from the project root:
+
+```python
+from pipeline import run_pipeline
+
+result = run_pipeline("What is photosynthesis?")
+
+print(result["final_answer"])
+print(result["basic_confidence"])
+print(result["disputed_claims"])
+```
+
+To use your own prompt, pass a template file that contains `{question}`:
+
+```python
+from pipeline import ArbitrationPipeline
+
+pipeline = ArbitrationPipeline(canonical_prompt_path="my_prompt.txt")
+result = pipeline.run("How does quantum entanglement work?")
+```
+
+To add or swap a model, edit the `llm_clients` dictionary. Each value is a function that takes a prompt and returns text:
+
+```python
+from agents import call_llm_a
+
+pipeline.llm_clients["openai"] = call_llm_a   # needs a real OPENAI_API_KEY
+```
+
+## Result fields
+
+| Field | Description |
+|---|---|
+| `question` | The original question |
+| `interpreter_metadata` | Concept, intent, difficulty and keywords |
+| `llm_responses` | Raw response from each model |
+| `claim_sets` | Claims extracted from each model |
+| `agreement_table` | Each claim and the models that support it |
+| `supported_claims` | Claims backed by at least two models, plus any unanimous claims |
+| `unanimous_claims` | Claims with the highest level of support found in this run |
+| `disputed_claims` | Claims backed by only one model |
+| `final_answer` | Supported claims joined in alphabetical order |
+| `basic_confidence` | Supported claims ÷ total claims |
+| `confidence_score` | Weighted score (see [Known issues](#known-issues)) |
+| `confidence_interpretation` | Text label for `confidence_score` |
+| `pairwise_agreement` | Share of claim groups that each pair of models has in common |
+| `statistics` | Claim counts and the models that responded |
+
+## Confidence scoring
+
+`confidence_score` is meant to reward agreement and apply a half-weight penalty to disputed claims:
+
+```
+(unanimous + supported) / (unanimous + supported + 0.5 × disputed)
+```
+
+| Score | Label |
+|---|---|
+| 0.90 and above | Very High |
+| 0.75 to 0.89 | High |
+| 0.60 to 0.74 | Moderate |
+| 0.40 to 0.59 | Low |
+| Below 0.40 | Very Low |
+
+`ConfidenceScorer` also has entropy-based and composite scores, which the pipeline does not use.
+
+Claims are grouped at a cosine similarity of 0.8 for the agreement table and 0.6 for pairwise agreement, so the two can give different pictures of the same run.
+
+## Known issues
+
+- **`confidence_score` is currently unreliable.** `compute_advanced_confidence` passes its arguments to `compute_weighted_confidence` in the wrong order, so the score rises with disagreement. With two models and ten claims, one shared claim scores 0.952 and ten shared claims score 0.667.
+- **Total disagreement looks like consensus.** "Unanimous" is measured against the best-supported claim in the run, not the number of models. If no claim is shared, or only one model responds, every claim is marked unanimous and included in the final answer. This also makes `basic_confidence` 1.0, so check `pairwise_agreement` and `statistics["llms_used"]` as well.
+- **`pip install .` does not produce a working command.** The `arbitration-engine` command fails with `No module named 'arbitration_engine'`. Run the project from source.
+- **Two of the 28 tests fail.** See [Tests](#tests).
+
+## Limitations
+
+- Models are called one at a time, with a 30-second timeout and no retries or caching.
+- Claims are whole sentences found with simple English-only rules, so some valid facts are missed.
+- Agreement is not proof: models can share the same mistake.
+- The final answer is a list of claims, not rewritten prose.
+
+## Tests
+
+Run these from the folder that contains `arbitration_engine`:
+
+```bash
+pip install pytest
+python -m pytest arbitration_engine/tests.py -v
+python -m arbitration_engine.examples
+```
+
+The tests and the default examples make no API calls. Currently 26 of 28 tests pass. The failures are `test_extract_concept_scientific` (the plural "molecules" is not recognised) and `test_extract_multiple_claims` ("orbits" is not in the list of verbs).
+
+## Project structure
 
 ```
 arbitration_engine/
-├── agents/                  # LLM clients and agent implementations
-│   ├── interpreter_agent.py # Question analysis and metadata extraction
-│   ├── hyde_agent.py        # Hypothetical Document Embeddings generation
-│   └── llm_clients.py       # OpenAI, Cohere, and Ollama API clients
-├── arbitration/             # Core arbitration logic
-│   ├── claim_extractor.py   # Atomic claim extraction from responses
-│   ├── agreement_engine.py  # Multi-LLM consensus analysis
-│   └── confidence_scorer.py # Confidence score computation
-├── prompts/                 # Prompt templates
-│   └── canonical_prompt.txt # Standard prompt sent to all LLMs
-└── pipeline/                # Orchestration
-    └── run_pipeline.py      # Main pipeline coordinator
-```
-
-## Requirements
-
-### Python Dependencies
-
-```bash
-pip install requests
-```
-
-### LLM Provider Setup
-
-#### 1. OpenAI API
-
-- Sign up at: https://platform.openai.com/
-- Generate API key
-- Export environment variable:
-  ```bash
-  export OPENAI_API_KEY='sk-your-key-here'
-  ```
-
-#### 2. Cohere API
-
-- Sign up at: https://cohere.com/
-- Generate API key
-- Export environment variable:
-  ```bash
-  export COHERE_API_KEY='your-key-here'
-  ```
-
-#### 3. Ollama (Local LLaMA 3)
-
-- Install Ollama: https://ollama.ai/
-- Pull LLaMA 3 model:
-  ```bash
-  ollama pull llama3
-  ```
-- Start Ollama server:
-  ```bash
-  ollama serve
-  ```
-- (Optional) Export custom base URL:
-  ```bash
-  export OLLAMA_BASE_URL='http://localhost:11434'
-  ```
-
-## Installation
-
-1. **Clone or download the repository**
-
-2. **Install Python dependencies**
-   ```bash
-   pip install requests
-   ```
-
-3. **Configure environment variables**
-   ```bash
-   export OPENAI_API_KEY='your-openai-key'
-   export COHERE_API_KEY='your-cohere-key'
-   export OLLAMA_BASE_URL='http://localhost:11434'  # Optional
-   ```
-
-4. **Ensure Ollama is running**
-   ```bash
-   ollama serve
-   ```
-
-## Usage
-
-### Quick Start
-
-Run the demo script:
-
-```bash
-cd arbitration_engine/pipeline
-python run_pipeline.py
-```
-
-The demo will:
-- Check environment configuration
-- Present example questions
-- Allow custom question input
-- Display detailed arbitration results
-- Offer to save results as JSON
-
-### Programmatic Usage
-
-```python
-from arbitration_engine.pipeline import run_pipeline
-
-# Run arbitration on a question
-result = run_pipeline("What is photosynthesis?")
-
-# Access results
-print(f"Confidence: {result['confidence_score']:.3f}")
-print(f"Final Answer: {result['final_answer']}")
-print(f"Disputed Claims: {len(result['disputed_claims'])}")
-
-# Detailed analysis
-for llm_name, claims in result['claim_sets'].items():
-    print(f"{llm_name}: {len(claims)} claims")
-```
-
-### Advanced Usage
-
-```python
-from arbitration_engine.pipeline import ArbitrationPipeline
-from arbitration_engine.agents import run_interpreter_agent
-
-# Initialize pipeline with custom prompt
-pipeline = ArbitrationPipeline(
-    canonical_prompt_path='custom_prompt.txt'
-)
-
-# Run analysis
-result = pipeline.run("How does quantum entanglement work?")
-
-# Access detailed metrics
-print(result['pairwise_agreement'])
-print(result['statistics'])
-```
-
-## Output Structure
-
-The pipeline returns a comprehensive dictionary:
-
-```python
-{
-    'question': str,                    # Original question
-    'interpreter_metadata': dict,       # Concept, intent, difficulty, keywords
-    'llm_responses': dict,              # Raw responses from each LLM
-    'claim_sets': dict,                 # Extracted claims per LLM
-    'agreement_table': dict,            # Claims → supporting LLMs
-    'supported_claims': list,           # Claims with ≥2 LLM support
-    'disputed_claims': list,            # Claims with only 1 LLM support
-    'unanimous_claims': list,           # Claims supported by all LLMs
-    'confidence_score': float,          # Overall confidence (0-1)
-    'confidence_interpretation': str,   # Human-readable confidence level
-    'final_answer': str,                # Merged consensus answer
-    'pairwise_agreement': dict,         # Agreement scores between LLM pairs
-    'statistics': dict                  # Detailed statistics
-}
-```
-
-## Confidence Scoring
-
-The system provides multiple confidence metrics:
-
-### Basic Confidence
-Simple ratio of supported claims to total claims.
-
-### Weighted Confidence (Primary)
-Incorporates:
-- **Unanimous claims** (1.5x weight): All LLMs agree
-- **Supported claims** (1.0x weight): ≥2 LLMs agree
-- **Disputed claims** (0.3x penalty): Only 1 LLM supports
-
-### Entropy-Based Confidence
-Uses information entropy of agreement distribution:
-- Lower entropy (more consensus) → Higher confidence
-- Higher entropy (more disagreement) → Lower confidence
-
-### Interpretation Levels
-- **≥0.90**: Very High - Strong consensus
-- **≥0.75**: High - Majority agreement
-- **≥0.60**: Moderate - Reasonable consensus
-- **≥0.40**: Low - Significant disagreement
-- **<0.40**: Very Low - Little consensus
-
-## Claim Extraction
-
-Claims are extracted using:
-1. **Sentence segmentation**: Split responses into sentences
-2. **Factual filtering**: Remove non-factual content (opinions, hedges)
-3. **Normalization**: Lowercase, whitespace cleanup, punctuation removal
-4. **Atomic claims**: Each claim is a single verifiable statement
-
-Example:
-```
-Response: "Photosynthesis is the process by which plants convert light into energy. It occurs in chloroplasts."
-
-Claims:
-- "photosynthesis is the process by which plants convert light into energy"
-- "it occurs in chloroplasts"
-```
-
-## Agreement Analysis
-
-### Agreement Levels
-- **Unanimous (3/3)**: All LLMs agree
-- **Supported (≥2/3)**: Consensus threshold met
-- **Disputed (1/3)**: Single LLM only
-
-### Pairwise Agreement
-Jaccard similarity between each LLM pair:
-```
-similarity = |claims₁ ∩ claims₂| / |claims₁ ∪ claims₂|
-```
-
-## Error Handling
-
-The system includes comprehensive error handling:
-
-- **Missing API Keys**: Clear error messages with setup instructions
-- **LLM Failures**: Graceful degradation (continues with available LLMs)
-- **Network Errors**: Timeout handling and retry suggestions
-- **Invalid Responses**: Validation and fallback mechanisms
-
-## Logging
-
-Detailed logging at multiple levels:
-
-```python
-import logging
-
-# Set logging level
-logging.basicConfig(level=logging.DEBUG)
-
-# Logs include:
-# - API calls and response sizes
-# - Claim extraction counts
-# - Agreement statistics
-# - Confidence calculations
-# - Error traces
+├── agents/
+│   ├── interpreter_agent.py    # Tags the question
+│   ├── hyde_agent.py           # Optional HyDE generator, not in the pipeline
+│   └── llm_clients.py          # OpenAI, Cohere and Groq clients
+├── arbitration/
+│   ├── claim_extractor.py      # Splits responses into claims
+│   ├── semantic_cluster.py     # Groups claims by cosine similarity
+│   ├── agreement_engine.py     # Embeddings and agreement table
+│   └── confidence_scorer.py    # Confidence formulas
+├── pipeline/
+│   └── run_pipeline.py         # Pipeline and command-line demo
+├── prompts/
+│   └── canonical_prompt.txt    # Prompt sent to every model
+├── a.py                        # Quick check of the Cohere and Groq keys
+├── examples.py
+├── tests.py
+├── requirements.txt
+└── setup.py
 ```
 
 ## Troubleshooting
 
-### "OPENAI_API_KEY environment variable not set"
-```bash
-export OPENAI_API_KEY='sk-your-key-here'
-```
+| Problem | What to do |
+|---|---|
+| `No module named 'sentence_transformers'` or `'sklearn'` | Run `pip install sentence-transformers scikit-learn` |
+| `No module named 'arbitration_engine'` | Check the folder name, and run tests and examples from its parent folder |
+| `Missing required environment variables` | Add all three keys to `.env` in the project root |
+| Groq returns a model error | [Update the Groq model](#3-update-the-groq-model) |
+| `All LLM calls failed` | Read the per-provider errors below the message, then check your keys, rate limits and connection |
 
-### "Cannot connect to Ollama"
-Ensure Ollama is running:
-```bash
-ollama serve
-```
+## Roadmap
 
-### "All LLM calls failed"
-Check:
-1. API keys are correctly set
-2. Network connectivity
-3. API rate limits
-4. Ollama server is running (for Ollama)
-
-### Low confidence scores
-This is normal when:
-- Question is ambiguous
-- LLMs interpret question differently
-- Topic has multiple valid perspectives
-
-## Limitations
-
-- **No retry logic**: Single API call per LLM (by design)
-- **Synchronous execution**: LLMs called sequentially
-- **Simple claim extraction**: Uses sentence-based splitting
-- **No caching**: Each run makes fresh API calls
-- **English only**: Optimized for English language queries
-
-## Future Enhancements
-
-Potential improvements for production deployment:
-
-1. **Async execution**: Parallel LLM calls
-2. **Advanced NLP**: Semantic claim similarity
-3. **Caching layer**: Response and claim caching
-4. **Retry logic**: Exponential backoff for failures
-5. **More LLMs**: Anthropic Claude, Google PaLM, etc.
-6. **Web interface**: Dashboard for results visualization
-7. **Database storage**: Persistent result storage
-8. **A/B testing**: Prompt optimization framework
+- Fix the scoring and unanimity issues above
+- Use the interpreter's output to route questions to suitable models
+- Call models in parallel, with retries and caching
+- Rewrite the agreed claims into a readable answer
 
 ## License
 
-Research prototype - use as needed for research and educational purposes.
-
-## Contributing
-
-This is a research prototype. Feel free to extend and modify for your use case.
-
-## Support
-
-For issues with:
-- **OpenAI API**: https://platform.openai.com/docs
-- **Cohere API**: https://docs.cohere.com/
-- **Ollama**: https://github.com/ollama/ollama
-
----
-
-**Note**: This system is designed for research and prototyping. Production deployment would require additional security, monitoring, and optimization.
+For research and educational use.
